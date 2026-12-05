@@ -177,6 +177,13 @@ def app_processes():
             if name.lower() in names and pid != os.getpid()]
 
 
+def t3_processes():
+    names = {'t3.exe', 't3code.exe', 't3 code.exe', 't3 code (beta).exe',
+             't3-resource-monitor.exe', 't3-code-server.exe'}
+    return [{'pid': pid, 'name': name} for pid, name in processes().items()
+            if name.lower() in names and pid != os.getpid()]
+
+
 def directory_handles(root):
     """Best-effort handle evidence, not proof that an entry denies rename.
 

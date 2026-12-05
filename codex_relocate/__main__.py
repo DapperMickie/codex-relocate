@@ -23,6 +23,8 @@ def main():
     p = sub.add_parser('move', help='Copy, SHA-256 verify, switch; keep original')
     p.add_argument('source')
     p.add_argument('destination')
+    p = sub.add_parser('move-both', help='Move Codex and T3 under an existing destination parent')
+    p.add_argument('parent')
     for name in ('resume', 'release', 'rollback'):
         p = sub.add_parser(name)
         p.add_argument('job_id')
@@ -48,6 +50,8 @@ def main():
             engine = Engine(args.state_dir, lambda msg: print(msg, file=sys.stderr, flush=True))
             if args.command == 'move':
                 result = engine.migrate(args.source, args.destination)
+            elif args.command == 'move-both':
+                result = engine.migrate_desktop_data(args.parent)
             elif args.command == 'jobs':
                 result = engine.jobs()
             else:

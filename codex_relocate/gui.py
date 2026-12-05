@@ -17,10 +17,14 @@ TEXT = {
     'source': ('Source folder', '源文件夹'),
     'destination': ('New destination folder', '目标文件夹（必须为新目录）'),
     'browse': ('Browse…', '浏览…'),
-    'discover': ('Find Codex folders', '发现 Codex 目录'),
+    'discover': ('Find Codex and T3 folders', '发现 Codex 和 T3 目录'),
     'scan': ('Check size', '检查占用'),
     'diagnose': ('Diagnose handles', '诊断占用'),
     'move': ('Verify & move', '校验并迁移'),
+    'move_both': ('Move Codex and T3…', '迁移 Codex 和 T3…'),
+    'confirm_both': ('Close Codex, ChatGPT and T3 Code, including local T3 servers.\n'
+                     'Copy and switch both folders, keeping both originals?\n\n',
+                     '关闭 Codex、ChatGPT、T3 Code 和本地 T3 服务。\n复制并切换两个目录，保留原件？\n\n'),
     'jobs': ('Recent migrations', '迁移记录'),
     'resume': ('Resume', '继续'),
     'release': ('Release space', '释放空间'),
@@ -63,7 +67,7 @@ class App:
         self.engine = Engine(state_dir, lambda msg: self.events.put(('progress', msg)))
         self.translated = []
         self.actions = []
-        root.title('Codex Relocate')
+        root.title('Codex & T3 Relocate')
         root.geometry('820x720')
         root.minsize(760, 700)
         root.configure(bg='#f6f7fb')
@@ -80,7 +84,7 @@ class App:
         shell.pack(fill='both', expand=True)
         top = ttk.Frame(shell)
         top.pack(fill='x')
-        ttk.Label(top, text='Codex Relocate', style='Title.TLabel').pack(side='left')
+        ttk.Label(top, text='Codex & T3 Relocate', style='Title.TLabel').pack(side='left')
         picker = ttk.Combobox(top, textvariable=self.language, values=['English', '中文'], state='readonly', width=9)
         picker.pack(side='right')
         picker.bind('<<ComboboxSelected>>', lambda event: self.translate())
@@ -97,6 +101,7 @@ class App:
         for key, cmd in [('discover', self.find), ('scan', self.check_size), ('diagnose', self.check_handles)]:
             self.button(row, key, cmd).pack(side='left', padx=(0, 6))
         self.button(row, 'move', self.move, style='Accent.TButton').pack(side='right')
+        self.button(shell, 'move_both', self.move_both).pack(anchor='e', pady=(0, 6))
         self.label(shell, 'note', style='Muted.TLabel', wraplength=740).pack(anchor='w', pady=(2, 18))
         self.label(shell, 'jobs').pack(anchor='w', pady=(0, 6))
         self.job_picker = ttk.Combobox(shell, state='readonly')
@@ -184,7 +189,7 @@ class App:
                     self.status.set(self.t('ready'))
                     if kind == 'error':
                         self.log('Error: ' + value)
-                        messagebox.showerror('Codex Relocate', value)
+                        messagebox.showerror('Codex & T3 Relocate', value)
                     else:
                         if isinstance(value, dict):
                             value = {k: v for k, v in value.items() if k != 'manifest'}
@@ -205,6 +210,11 @@ class App:
         zh = self.language.get() == '中文'
         if not isinstance(value, dict):
             return str(value)
+        if 'migrations' in value:
+            lines = ['{} → {}'.format(job['source'], job['destination']) for job in value['migrations']]
+            lines += ['Already moved: ' + path for path in value['already_moved']]
+            lines.append('Select each migration to release its original or undo the switch.')
+            return '\n'.join(lines)
         if 'phase' in value:
             phase = {'migrated': '已切换，原件保留', 'released': '已释放旧副本', 'rolled_back': '已恢复原路径',
                      'copying': '复制中', 'switch_pending': '等待切换', 'releasing': '清理待继续'}.get(value['phase'], value['phase'])
@@ -246,10 +256,18 @@ class App:
     def move(self):
         source, destination = self.source.get(), self.destination.get()
         if not source or not destination:
-            messagebox.showerror('Codex Relocate', self.t('source') + ' / ' + self.t('destination'))
+            messagebox.showerror('Codex & T3 Relocate', self.t('source') + ' / ' + self.t('destination'))
             return
-        if messagebox.askyesno('Codex Relocate', self.t('confirm_move') + source + '\n→ ' + destination):
+        if messagebox.askyesno('Codex & T3 Relocate', self.t('confirm_move') + source + '\n→ ' + destination):
             self.run(lambda: self.engine.migrate(source, destination))
+
+    def move_both(self):
+        parent = filedialog.askdirectory(title=self.t('destination'), mustexist=True)
+        if not parent:
+            return
+        paths = '\n'.join(str(Path(parent) / folder) for folder in ('Codex', 'T3'))
+        if messagebox.askyesno('Codex & T3 Relocate', self.t('confirm_both') + paths):
+            self.run(lambda: self.engine.migrate_desktop_data(parent))
 
     def refresh_jobs(self):
         try:
@@ -264,17 +282,17 @@ class App:
     def job_action(self, action):
         index = self.job_picker.current()
         if index < 0:
-            messagebox.showinfo('Codex Relocate', self.t('choose_job'))
+            messagebox.showinfo('Codex & T3 Relocate', self.t('choose_job'))
             return
         job = self.job_list[index]
-        if action != 'resume' and not messagebox.askyesno('Codex Relocate', self.t('confirm_' + action) +
+        if action != 'resume' and not messagebox.askyesno('Codex & T3 Relocate', self.t('confirm_' + action) +
                                                         job['source'] + '\n→ ' + job['destination']):
             return
         self.run(lambda: getattr(self.engine, action)(job['id']))
 
     def close(self):
         if self.busy:
-            messagebox.showinfo('Codex Relocate', self.t('busy_close'))
+            messagebox.showinfo('Codex & T3 Relocate', self.t('busy_close'))
         else:
             self.root.after_cancel(self.poll_id)
             self.root.destroy()

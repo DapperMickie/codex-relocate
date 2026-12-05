@@ -1,11 +1,10 @@
 """Read-only candidates; no scanning of chat contents or authentication files."""
 import ctypes as c
 from ctypes import wintypes as w
-import os
 from pathlib import Path
 import shutil
 
-from .engine import exists, is_link, full, snapshot, summary
+from .engine import desktop_data_roots, exists, is_link, full, snapshot, summary
 
 
 def documents_folder():
@@ -21,7 +20,7 @@ def documents_folder():
 def candidates():
     docs = documents_folder()
     raw = [('Documents', docs / 'ChatGPT'), ('Documents', docs / 'Codex'),
-           ('Application state', full(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))),
+           *desktop_data_roots(),
            ('Runtime cache', Path.home() / '.cache' / 'codex-runtimes')]
     seen, out = set(), []
     for category, path in raw:

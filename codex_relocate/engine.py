@@ -153,7 +153,20 @@ def requires_app_exit(source):
         configured and inside(source, configured))
 
 
+def desktop_data_roots():
+    return (
+        ('Codex', full(os.environ.get('CODEX_HOME') or Path.home() / '.codex')),
+        ('T3 Code', Path.home() / '.t3'),
+    )
+
+
 def check_apps(source):
+    t3_root = desktop_data_roots()[1][1]
+    if inside(source, t3_root) or '.t3' in {part.lower() for part in full(source).parts}:
+        running = win.t3_processes()
+        if running:
+            raise MigrationError('Close T3 Code, stop local T3 servers, and run this tool independently. Running: ' +
+                                 ', '.join('{} ({})'.format(p['name'], p['pid']) for p in running))
     if requires_app_exit(source):
         running = win.app_processes()
         if running:
@@ -186,7 +199,7 @@ def validate_paths(source, destination, state_dir):
     for name in ('WINDIR', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData'):
         if os.environ.get(name) and (inside(source, os.environ[name]) or inside(destination, os.environ[name])):
             raise MigrationError('System/application installation directories are not supported.')
-    for protected in (full(state_dir), Path.cwd(), full(sys.executable)):
+    for protected in (full(state_dir), Path.cwd(), full(sys.executable), full(__file__)):
         if inside(protected, source) or inside(protected, destination):
             raise MigrationError('Tool, working directory, or journal is inside the selected tree.')
     check_apps(source)
@@ -243,21 +256,49 @@ class Engine:
         return sorted([self.load(p.stem) for p in self.state_dir.glob('*.json')],
                       key=lambda x: x['updated_at'], reverse=True)
 
+    def migrate_desktop_data(self, parent):
+        parent = full(parent)
+        (_, codex), (_, t3) = desktop_data_roots()
+        paths = ((codex, parent / 'Codex'), (t3, parent / 'T3'))
+        if any(inside(left, right) or inside(right, left)
+               for left in paths[0] for right in paths[1]):
+            raise MigrationError('Codex and T3 migration paths overlap.')
+        pending, already_moved = [], []
+        with self.locked():
+            for source, destination in paths:
+                if exists(source) and is_link(source) and exists(destination):
+                    no_link_ancestors(destination)
+                    if source.resolve() == destination.resolve():
+                        already_moved.append(str(source))
+                        continue
+                pending.append(validate_paths(source, destination, self.state_dir))
+            jobs = []
+            for source, destination in pending:
+                self.progress('Moving {} → {}'.format(source, destination))
+                job = self._migrate(source, destination)
+                jobs.append({'id': job['id'], 'source': job['source'],
+                             'destination': job['destination'], 'phase': job['phase']})
+            return {'migrations': jobs, 'already_moved': already_moved}
+
     def migrate(self, source, destination):
         with self.locked():
             source, destination = validate_paths(source, destination, self.state_dir)
-            self.progress('Hashing source (including named streams)…')
-            manifest = snapshot(source, progress=self.progress)
-            size = summary(manifest)['bytes']
-            if shutil.disk_usage(destination.parent).free < size + max(64 * 1024 * 1024, size // 100):
-                raise MigrationError('Not enough destination space (includes a safety margin).')
-            job_id = uuid.uuid4().hex
-            job = {'schema': 1, 'id': job_id, 'source': str(source), 'destination': str(destination),
-                   'backup': str(source.with_name(source.name + '.relocate-' + job_id)),
-                   'source_identity': identity(source), 'manifest': manifest, 'summary': summary(manifest),
-                   'free_before': shutil.disk_usage(source.anchor).free}
-            self.save(job, 'planned')
-            return self._resume(job)
+            return self._migrate(source, destination)
+
+    def _migrate(self, source, destination):
+        self.progress('Hashing source (including named streams)…')
+        manifest = snapshot(source, progress=self.progress)
+        size = summary(manifest)['bytes']
+        if shutil.disk_usage(destination.parent).free < size + max(64 * 1024 * 1024, size // 100):
+            raise MigrationError('Not enough destination space (includes a safety margin).')
+        job_id = uuid.uuid4().hex
+        job = {'schema': 1, 'id': job_id, 'source': str(source), 'destination': str(destination),
+               'backup': str(source.with_name(source.name + '.relocate-' + job_id)),
+               'source_identity': identity(source), 'manifest': manifest, 'summary': summary(manifest),
+               'free_before': shutil.disk_usage(source.anchor).free}
+        self.save(job, 'planned')
+        return self._resume(job)
+
 
     def resume(self, job_id):
         with self.locked():

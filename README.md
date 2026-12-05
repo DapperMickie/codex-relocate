@@ -1,4 +1,29 @@
-# Codex Relocate
+# Codex & T3 Relocate
+
+This fork also moves T3 Code's Windows data folder (`%USERPROFILE%\.t3`).
+It leaves the original paths available through NTFS junctions.
+
+## Move both on Windows
+
+1. Put this tool outside the Codex and T3 data folders. With Python 3.9+
+   installed, open `Start.cmd` from File Explorer.
+2. Quit T3 Code, ChatGPT and Codex. Stop standalone local T3 server
+   processes if you use them. The tool does not stop apps for you.
+3. Choose **Move Codex and T3…** and select an existing destination parent,
+   for example `D:\AI-Data`. The app creates separate `Codex` and `T3` folders.
+   **Find Codex and T3 folders** also lists the discovered roots for single moves.
+4. Keep both apps closed while deciding what to do with the originals.
+   Each completed move has its own recovery record. Select it to choose
+   **Release space** or **Undo switch**. If the second move fails, any first
+   move remains in Recent migrations and its original is still available.
+   Use **Resume** for an interrupted individual migration.
+
+The CLI equivalent is `python run.py move-both "D:\AI-Data"`. Source
+paths use `CODEX_HOME` (or `%USERPROFILE%\.codex`) and
+`%USERPROFILE%\.t3`. T3 desktop installation files, AppData UI
+settings, and projects outside the selected root stay in place.
+
+## Upstream overview
 
 **Move the data. Keep the path.**
 

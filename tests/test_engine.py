@@ -29,6 +29,41 @@ class MigrationTests(unittest.TestCase):
     def move(self):
         return self.engine.migrate(self.source, self.dest)
 
+    def test_desktop_batch_creates_separate_jobs_and_skips_completed_switches(self):
+        codex = self.root / '.codex'
+        t3 = self.root / '.t3'
+        codex.mkdir()
+        t3.mkdir()
+        (codex / 'codex.txt').write_text('session')
+        (t3 / 't3.txt').write_text('project')
+        roots = (('Codex', codex), ('T3 Code', t3))
+        with patch('codex_relocate.engine.desktop_data_roots', return_value=roots), patch.object(
+                win, 'processes', return_value={}):
+            result = self.engine.migrate_desktop_data(self.root)
+            second = self.engine.migrate_desktop_data(self.root)
+            self.engine.release(result['migrations'][0]['id'])
+            self.engine.rollback(result['migrations'][1]['id'])
+        self.assertEqual(len(result['migrations']), 2)
+        self.assertEqual(second['already_moved'], [str(codex), str(t3)])
+        self.assertEqual((codex / 'codex.txt').read_text(), 'session')
+        self.assertEqual((t3 / 't3.txt').read_text(), 'project')
+        self.assertTrue(is_link(codex))
+        self.assertFalse(is_link(t3))
+
+    def test_running_t3_blocks_batch_before_moving_codex(self):
+        codex = self.root / '.codex'
+        t3 = self.root / '.t3'
+        codex.mkdir()
+        t3.mkdir()
+        roots = (('Codex', codex), ('T3 Code', t3))
+        with patch('codex_relocate.engine.desktop_data_roots', return_value=roots), patch.object(
+                win, 'processes', return_value={123: 'T3 Code (Beta).exe'}):
+            with self.assertRaisesRegex(MigrationError, 'Close T3 Code'):
+                self.engine.migrate_desktop_data(self.root)
+        self.assertFalse(is_link(codex))
+        self.assertFalse((self.root / 'Codex').exists())
+        self.assertEqual(self.engine.jobs(), [])
+
     def test_move_release_preserves_external_junction_and_named_stream(self):
         external = self.root / 'external'
         external.mkdir()
