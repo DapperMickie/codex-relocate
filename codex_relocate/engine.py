@@ -465,25 +465,75 @@ class Engine:
                     raise MigrationError('Original changed before switch.')
                 if content(snapshot(d, progress=self.report)) != destination_content(job['manifest']):
                     raise MigrationError('Destination changed before switch.')
-            if not exists(b):
-                try:
-                    os.rename(win.extended(s), win.extended(b))
-                except OSError as exc:
-                    raise MigrationError('Cannot rename source. Run Diagnose to identify open handles; '
-                                         'do not assume administrator rights fix it. ' + str(exc)) from exc
-            if not exists(s):
-                try:
-                    win.make_junction(s, d)
-                except BaseException:
-                    if not exists(s):
-                        os.rename(win.extended(b), win.extended(s))
-                    raise
-            if not is_link(s) or not os.path.samefile(win.extended(s), win.extended(d)):
-                raise MigrationError('Source entry is not the expected junction; original retained at ' + str(b))
-            self._write_probe(s, d)
-            self.save(job, 'migrated')
-            self.progress('Switched. Original retained. Choose Release space after checking your files.')
+            self._switch(job, s, d, b, 'migrated')
         return job
+
+    def _switch(self, job, s, d, b, phase):
+        if not exists(b):
+            try:
+                os.rename(win.extended(s), win.extended(b))
+            except OSError as exc:
+                raise MigrationError('Cannot rename source. Run Diagnose to identify open handles; '
+                                     'do not assume administrator rights fix it. ' + str(exc)) from exc
+        if not exists(s):
+            try:
+                win.make_junction(s, d)
+            except BaseException:
+                if not exists(s):
+                    os.rename(win.extended(b), win.extended(s))
+                raise
+        if not is_link(s) or not os.path.samefile(win.extended(s), win.extended(d)):
+            raise MigrationError('Source entry is not the expected junction; original retained at ' + str(b))
+        self._write_probe(s, d)
+        self.save(job, phase)
+        self.progress('Switched. Original retained at ' + job['backup'] if phase == 'fast_migrated'
+                      else 'Switched. Original retained. Choose Release space after checking your files.')
+
+    def fast_finish(self, job_id):
+        # Restricted to an existing, journal-owned T3 destination. Never
+        # purge extras or auto-delete the C: backup in metadata-only mode.
+        with self.locked():
+            job = self.load(job_id)
+            source, dest, backup = (Path(job[key]) for key in ('source', 'destination', 'backup'))
+            if source != desktop_data_roots()[1][1]:
+                raise MigrationError('Fast finish is available for the T3 data folder.')
+            if job['phase'] == 'fast_migrated':
+                self._check_switched(job)
+                return job
+            if job['phase'] not in ('copying', 'switch_pending', 'fast_switch_pending'):
+                raise MigrationError('Select an existing T3 copy waiting to finish.')
+            check_apps(source)
+            original = backup if exists(backup) else source
+            if original == backup and job['phase'] != 'fast_switch_pending':
+                raise MigrationError('A previous switch needs standard Resume.')
+            self._assert_directory(original, job['source_identity'])
+            self._assert_directory(dest, job['destination_identity'])
+            if original == backup and exists(source) and (
+                    not is_link(source) or not os.path.samefile(win.extended(source), win.extended(dest))):
+                raise MigrationError('The original path is occupied unexpectedly.')
+            self._recover_partial(job, dest)
+            stage = dest / ('.relocate-copy-' + job_id)
+            if exists(stage):
+                self._stage(job, dest)
+                os.rmdir(win.extended(stage))
+                job.pop('copy_stage_identity', None)
+
+            self.report('Checking remaining differences by size and timestamp…')
+            status = win.robocopy_delta(original, dest, list_only=True)
+            if status & 6:
+                raise MigrationError('Extra or mismatched staged entries are preserved. Use Refresh and resume.')
+            if status & 1:
+                self.report('Copying only remaining differences with Robocopy…')
+                win.robocopy_delta(original, dest)
+            self.report('Checking that no differences remain…')
+            if win.robocopy_delta(original, dest, list_only=True) != 0:
+                raise MigrationError('The folders continued changing. Fast finish can be retried.')
+
+            self.checkpoint()
+            check_apps(source)
+            self.save(job, 'fast_switch_pending')
+            self._switch(job, source, dest, backup, 'fast_migrated')
+            return job
 
     def _stage(self, job, destination):
         # The protected destination DACL is in place before the workspace is
@@ -597,6 +647,8 @@ class Engine:
             job = self.load(job_id)
             if job['phase'] == 'released':
                 return job
+            if job['phase'] in ('fast_migrated', 'fast_releasing'):
+                return self._release_fast(job)
             if job['phase'] not in ('migrated', 'releasing'):
                 raise MigrationError('Only a verified switched job can release its original.')
             check_apps(job['source'])
@@ -650,6 +702,38 @@ class Engine:
             self.save(job, 'released')
             self.progress('Original removed. Report includes actual free-space change (other apps may affect it).')
             return job
+
+    def _release_fast(self, job):
+        check_apps(job['source'])
+        source, dest, backup = self._check_switched(job)
+        if source != desktop_data_roots()[1][1]:
+            raise MigrationError('Fast release is available for the T3 data folder.')
+        if exists(backup):
+            self.report('Rechecking the Fast finish backup by size and timestamp…')
+            status = win.robocopy_delta(backup, dest, list_only=True)
+            allowed = 2 if job['phase'] == 'fast_releasing' else 0
+            if status & ~allowed:
+                raise MigrationError('The T3 data changed. The original backup was kept.')
+            self.checkpoint()
+            self.save(job, 'fast_releasing')
+            # Python 3.9+ removes Windows junction entries without descending
+            # into them. Only operate on the identity-checked backup root.
+            self._assert_directory(backup, job['source_identity'])
+
+            def remove_readonly(remove, path, exc_info):
+                error = exc_info[1]
+                if remove != os.unlink or not isinstance(error, PermissionError) or is_link(path):
+                    raise error
+                os.chmod(win.extended(path), stat.S_IWRITE | stat.S_IREAD)
+                remove(path)
+
+            shutil.rmtree(win.extended(backup), onerror=remove_readonly)
+        elif job['phase'] != 'fast_releasing':
+            raise MigrationError('The original backup is missing.')
+        job['free_after'] = shutil.disk_usage(source.anchor).free
+        job['observed_free_change'] = job['free_after'] - job['free_before']
+        self.save(job, 'released')
+        return job
 
     def rollback(self, job_id):
         with self.locked():

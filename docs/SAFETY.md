@@ -31,6 +31,16 @@ A process/power failure between creating an entry and recording its identity may
 
 If source files changed after an interrupted copy or a blocked rename, **Resume** refreshes the snapshot and keeps matching files already staged. **Refresh and resume** explicitly forces that check. Staged entries that differ or disappeared from the source go into a separate protected sibling directory. The old source stays in place until the refreshed copy verifies. If destination files changed after switch, automatic cleanup/undo also refuses. Resolve versions manually with a backup before removing the retained tree.
 
+## Fast finish for a staged T3 move
+
+**Fast finish T3** uses Robocopy to reuse the existing staged copy and transfer the
+remaining metadata differences. It compares size and timestamps instead of computing
+SHA-256 again. Extra or mismatched entries stop the operation and are preserved.
+The original remains on C: until you explicitly choose **Release space**, which
+rechecks the two folders using the same metadata comparison. Do that before reopening
+T3 if you want to free the space immediately. If Windows blocks the rename, quit apps
+holding the source open and retry **Fast finish T3**.
+
 ## Limits
 
 - Stop all writers before migration/release. Process-name checks are a convenience, not a complete writer detector. There is no VSS snapshot or exclusive lock over the entire tree. Concurrent changes between checks remain possible; this is not designed for hostile, multi-user mutable directories.

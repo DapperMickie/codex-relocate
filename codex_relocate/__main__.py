@@ -30,6 +30,9 @@ def main():
         p.add_argument('job_id')
         if name in ('release', 'rollback'):
             p.add_argument('--yes', action='store_true', required=True, help='Confirm the named operation')
+    p = sub.add_parser('fast-finish', help='Finish an existing T3 copy using size and timestamp checks')
+    p.add_argument('job_id')
+    p.add_argument('--yes', action='store_true', required=True, help='Accept size and timestamp verification')
     sub.add_parser('jobs')
     args = parser.parse_args()
     if args.command in (None, 'gui'):
@@ -52,6 +55,8 @@ def main():
                 result = engine.migrate(args.source, args.destination)
             elif args.command == 'move-both':
                 result = engine.migrate_desktop_data(args.parent)
+            elif args.command == 'fast-finish':
+                result = engine.fast_finish(args.job_id)
             elif args.command == 'jobs':
                 result = engine.jobs()
             else:

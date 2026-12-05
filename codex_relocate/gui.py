@@ -27,6 +27,10 @@ TEXT = {
                      '关闭 Codex、ChatGPT、T3 Code 和本地 T3 服务。\n复制并切换两个目录，保留原件？\n\n'),
     'jobs': ('Recent migrations', '迁移记录'),
     'resume': ('Resume', '继续'),
+    'fast_finish': ('Fast finish T3', '快速完成 T3'),
+    'confirm_fast_finish': ('Finish with file size and timestamp checks instead of SHA-256?\n'
+                            'The C: folder will remain available as a backup.\n\n',
+                            '使用文件大小和时间戳检查代替 SHA-256？\nC: 上的原目录将作为备份保留。\n\n'),
     'refresh': ('Refresh and resume', '更新快照并继续'),
     'confirm_refresh': ('Verify the current source and reuse matching copied files?\n'
                         'Conflicting staged entries will be kept separately.\n\n',
@@ -38,6 +42,8 @@ TEXT = {
     'ready': ('Ready · local only · no background service', '就绪 · 全程本地 · 无后台服务'),
     'confirm_move': ('Copy and verify this folder, then redirect the old path?\nThe original is retained.\n\n',
                      '复制并校验此目录，然后让原路径指向目标？\n旧副本会保留。\n\n'),
+    'confirm_fast_release': ('Recheck file sizes and timestamps, then permanently remove the T3 backup?\n\n',
+                             '重新检查文件大小和时间戳，然后永久删除 T3 备份？\n\n'),
     'confirm_release': ('Re-verify both copies and permanently remove the retained original?\n'
                         'After release, Undo switch is no longer available.\n\n',
                         '重新校验两份数据后永久删除保留的旧副本？\n释放后无法直接撤销切换。\n\n'),
@@ -115,7 +121,7 @@ class App:
         self.job_picker.pack(fill='x', ipady=3)
         row = ttk.Frame(shell)
         row.pack(fill='x', pady=8)
-        for key in ('resume', 'refresh', 'release', 'rollback'):
+        for key in ('resume', 'refresh', 'fast_finish', 'release', 'rollback'):
             self.button(row, key, lambda k=key: self.job_action(k)).pack(side='left', padx=(0, 7))
         self.output = tk.Text(shell, height=9, font=('Consolas', 10), bg='white', fg='#26334b',
                               relief='flat', padx=12, pady=10, wrap='word', state='disabled')
@@ -247,6 +253,9 @@ class App:
             if 'free_after' in value:
                 lines.append(('当前可用空间：' if zh else 'Free now: ') + human_bytes(value['free_after']))
                 lines.append(('可用空间变化：' if zh else 'Observed free-space change: ') + human_bytes(value['observed_free_change']))
+            elif value['phase'] == 'fast_migrated':
+                lines.append('Original retained at ' + value['backup'])
+                lines.append('Fast finish used size and timestamp verification. Choose Release space to remove the backup.')
             elif value['phase'] == 'migrated':
                 lines.append('下一步：释放空间，或撤销切换。' if zh else 'Next: Release space, or Undo switch.')
             return '\n'.join(lines)
@@ -306,7 +315,10 @@ class App:
             messagebox.showinfo('Codex & T3 Relocate', self.t('choose_job'))
             return
         job = self.job_list[index]
-        if action != 'resume' and not messagebox.askyesno('Codex & T3 Relocate', self.t('confirm_' + action) +
+        confirmation = 'confirm_' + action
+        if action == 'release' and job['phase'] in ('fast_migrated', 'fast_releasing'):
+            confirmation = 'confirm_fast_release'
+        if action != 'resume' and not messagebox.askyesno('Codex & T3 Relocate', self.t(confirmation) +
                                                         job['source'] + '\n→ ' + job['destination']):
             return
         self.run(lambda: getattr(self.engine, action)(job['id']))

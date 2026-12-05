@@ -290,3 +290,17 @@ def diagnose(root, timeout=20):
         return json.loads(p.stdout)
     except (subprocess.TimeoutExpired, ValueError) as exc:
         return {'handles': [], 'incomplete': True, 'error': type(exc).__name__}
+
+
+def robocopy_delta(source, destination, list_only=False):
+    executable = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'robocopy.exe'
+    command = [str(executable), str(source), str(destination), '/E', '/SJ', '/SL', '/MT:32',
+               '/R:1', '/W:1', '/COPY:DATS', '/DCOPY:DAT', '/NFL', '/NDL', '/NJH', '/NP']
+    if list_only:
+        command.append('/L')
+    result = subprocess.run(command, capture_output=True, text=True, errors='replace',
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if result.returncode >= 8 or result.returncode < 0:
+        details = (result.stdout + result.stderr).strip()
+        raise OSError('Robocopy failed ({})\n{}'.format(result.returncode, details[-2300:]))
+    return result.returncode

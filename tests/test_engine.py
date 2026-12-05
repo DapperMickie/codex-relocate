@@ -270,6 +270,35 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(identity(self.dest / 'keep.txt'), unchanged)
         self.assertEqual((self.source / 'hello.txt').read_text(), 'edited')
 
+    def test_fast_finish_reuses_staged_files_and_release_preserves_link_target(self):
+        external = self.root / 'external'
+        external.mkdir()
+        (external / 'keep.txt').write_text('external')
+        win.make_junction(self.source / 'external-link', external)
+        original = win.make_junction
+
+        def block_switch(link, target):
+            if link == self.source:
+                raise OSError('blocked switch')
+            return original(link, target)
+
+        with patch.object(win, 'make_junction', side_effect=block_switch):
+            with self.assertRaises(OSError):
+                self.move()
+        job_id = self.engine.jobs()[0]['id']
+        (self.source / 'hello.txt').write_text('latest T3 data')
+        roots = (('Codex', self.root / 'codex'), ('T3 Code', self.source))
+        with patch('codex_relocate.engine.desktop_data_roots', return_value=roots), patch.object(
+                win, 'processes', return_value={}):
+            job = self.engine.fast_finish(job_id)
+            self.assertEqual(job['phase'], 'fast_migrated')
+            self.assertEqual((self.source / 'hello.txt').read_text(), 'latest T3 data')
+            self.assertTrue(Path(job['backup']).exists())
+            self.assertTrue(is_link(self.dest / 'external-link'))
+            self.assertEqual(self.engine.release(job_id)['phase'], 'released')
+        self.assertEqual((external / 'keep.txt').read_text(), 'external')
+        self.assertFalse(Path(job['backup']).exists())
+
     def test_release_interruption_resumes_without_touching_target(self):
         (self.source / 'second.txt').write_text('second')
         job = self.move()
