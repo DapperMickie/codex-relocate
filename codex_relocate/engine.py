@@ -16,7 +16,10 @@ REPARSE = 0x400
 JUNCTION = 0xA0000003
 SYMLINK = 0xA000000C
 AF_UNIX = 0x80000023
-CODEX_UPDATER_SOCKET = Path('app-server-daemon') / 'daemon-updater.sock'
+CODEX_RUNTIME_SOCKETS = {
+    Path('app-server-daemon') / 'daemon-updater.sock',
+    Path('app-server-control') / 'app-server-control.sock',
+}
 
 
 class MigrationError(RuntimeError):
@@ -89,7 +92,7 @@ def snapshot(root, hashes=True, progress=lambda message: None):
             s = os.lstat(p)
             if s.st_file_attributes & REPARSE:
                 tag = s.st_reparse_tag
-                if tag == AF_UNIX and Path(rel) == CODEX_UPDATER_SOCKET and s.st_size == 0:
+                if tag == AF_UNIX and Path(rel) in CODEX_RUNTIME_SOCKETS and s.st_size == 0:
                     result[rel] = {'kind': 'socket', 'identity': [s.st_dev, s.st_ino]}
                     continue
                 if tag not in (JUNCTION, SYMLINK):
@@ -344,7 +347,7 @@ class Engine:
             # content verification succeed. Owned partial copies are resumable.
             for rel, item in sorted(job['manifest'].items(), key=lambda kv: (len(Path(kv[0]).parts), kv[0])):
                 if item['kind'] == 'socket':
-                    self.progress('Leaving the transient Codex updater socket in the original.')
+                    self.progress('Leaving the transient Codex socket in the original: {}'.format(rel))
                     continue
                 src, dst = s / rel, d / rel
                 if exists(dst):
@@ -479,10 +482,10 @@ class Engine:
                     (os.rmdir if item['directory'] else os.unlink)(win.extended(p))
                 elif item['kind'] == 'socket':
                     current = attrs(p)
-                    if Path(rel) != CODEX_UPDATER_SOCKET or current.st_size != 0 or (
+                    if Path(rel) not in CODEX_RUNTIME_SOCKETS or current.st_size != 0 or (
                             getattr(current, 'st_reparse_tag', None) != AF_UNIX or
                             [current.st_dev, current.st_ino] != item['identity']):
-                        raise MigrationError('Codex updater socket changed during cleanup.')
+                        raise MigrationError('Codex runtime socket changed during cleanup.')
                     os.unlink(win.extended(p))
                 elif item['kind'] == 'dir':
                     if is_link(p):
