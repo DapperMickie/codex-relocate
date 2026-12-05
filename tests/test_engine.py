@@ -64,6 +64,43 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse((self.root / 'Codex').exists())
         self.assertEqual(self.engine.jobs(), [])
 
+    def test_codex_updater_socket_is_retained_until_release_and_never_copied(self):
+        endpoint = self.source / 'app-server-daemon' / 'daemon-updater.sock'
+        endpoint.parent.mkdir()
+        # Windows Python does not expose AF_UNIX on every version. Create
+        # a real socket reparse point using the native Winsock API.
+        ws = c.WinDLL('ws2_32')
+        ws.socket.restype = c.c_size_t
+        ws.bind.argtypes = [c.c_size_t, c.c_void_p, c.c_int]
+        ws.closesocket.argtypes = [c.c_size_t]
+        startup = c.create_string_buffer(512)
+        self.assertEqual(ws.WSAStartup(0x0202, startup), 0)
+        try:
+            listener = ws.socket(1, 1, 0)
+            self.assertNotEqual(listener, c.c_size_t(-1).value)
+            try:
+                address = c.create_string_buffer(110)
+                address[:2] = b'\x01\x00'
+                encoded = os.fsencode(endpoint.name)
+                address[2:2 + len(encoded)] = encoded
+                cwd = Path.cwd()
+                try:
+                    os.chdir(endpoint.parent)
+                    self.assertEqual(ws.bind(listener, address, len(address)), 0, ws.WSAGetLastError())
+                finally:
+                    os.chdir(cwd)
+            finally:
+                ws.closesocket(listener)
+        finally:
+            ws.WSACleanup()
+        self.assertTrue(exists(endpoint))
+        job = self.move()
+        self.assertFalse(exists(self.dest / endpoint.relative_to(self.source)))
+        self.assertTrue(exists(Path(job['backup']) / endpoint.relative_to(self.source)))
+        self.engine.release(job['id'])
+        self.assertFalse(exists(Path(job['backup'])))
+        self.assertEqual((self.source / 'hello.txt').read_text(encoding='utf-8'), 'hello')
+
     def test_move_release_preserves_external_junction_and_named_stream(self):
         external = self.root / 'external'
         external.mkdir()

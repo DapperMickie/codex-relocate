@@ -15,6 +15,8 @@ from . import windows as win
 REPARSE = 0x400
 JUNCTION = 0xA0000003
 SYMLINK = 0xA000000C
+AF_UNIX = 0x80000023
+CODEX_UPDATER_SOCKET = Path('app-server-daemon') / 'daemon-updater.sock'
 
 
 class MigrationError(RuntimeError):
@@ -87,6 +89,9 @@ def snapshot(root, hashes=True, progress=lambda message: None):
             s = os.lstat(p)
             if s.st_file_attributes & REPARSE:
                 tag = s.st_reparse_tag
+                if tag == AF_UNIX and Path(rel) == CODEX_UPDATER_SOCKET and s.st_size == 0:
+                    result[rel] = {'kind': 'socket', 'identity': [s.st_dev, s.st_ino]}
+                    continue
                 if tag not in (JUNCTION, SYMLINK):
                     raise MigrationError('Unsupported reparse point (cloud placeholder or mount): ' + rel)
                 target = os.readlink(p)
@@ -132,6 +137,10 @@ def content(manifest):
     # Timestamps are used for source stability, not as a substitute for hashes.
     return {p: {k: v for k, v in item.items() if k not in ('mtime_ns', 'readonly')}
             for p, item in manifest.items()}
+
+
+def destination_content(manifest):
+    return {path: item for path, item in content(manifest).items() if item['kind'] != 'socket'}
 
 
 def summary(manifest):
@@ -334,6 +343,9 @@ class Engine:
             # A file becomes visible at its final name only after CopyFile and
             # content verification succeed. Owned partial copies are resumable.
             for rel, item in sorted(job['manifest'].items(), key=lambda kv: (len(Path(kv[0]).parts), kv[0])):
+                if item['kind'] == 'socket':
+                    self.progress('Leaving the transient Codex updater socket in the original.')
+                    continue
                 src, dst = s / rel, d / rel
                 if exists(dst):
                     if item['kind'] == 'dir' and not is_link(dst) and Path(win.extended(dst)).is_dir():
@@ -372,7 +384,7 @@ class Engine:
             self.progress('Verifying source and destination SHA-256…')
             if snapshot(s, progress=self.progress) != job['manifest']:
                 raise MigrationError('Source changed during copy; no switch performed.')
-            if content(snapshot(d, progress=self.progress)) != content(job['manifest']):
+            if content(snapshot(d, progress=self.progress)) != destination_content(job['manifest']):
                 raise MigrationError('Destination verification failed; no switch performed.')
             self.save(job, 'switch_pending')
         if job['phase'] == 'switch_pending':
@@ -381,7 +393,7 @@ class Engine:
             self._assert_directory(original, job['source_identity'])
             if content(snapshot(original, progress=self.progress)) != content(job['manifest']):
                 raise MigrationError('Original changed before switch.')
-            if content(snapshot(d, progress=self.progress)) != content(job['manifest']):
+            if content(snapshot(d, progress=self.progress)) != destination_content(job['manifest']):
                 raise MigrationError('Destination changed before switch.')
             if not exists(b):
                 try:
@@ -445,7 +457,7 @@ class Engine:
             check_apps(job['source'])
             s, d, b = self._check_switched(job)
             self.progress('Rechecking destination and retained original before release…')
-            if content(snapshot(d, progress=self.progress)) != content(job['manifest']):
+            if content(snapshot(d, progress=self.progress)) != destination_content(job['manifest']):
                 raise MigrationError('Destination changed since migration. Original retained; automatic release refused.')
             remaining = snapshot(b, progress=self.progress) if exists(b) else {}
             baseline = content(job['manifest'])
@@ -465,6 +477,13 @@ class Engine:
                     if not is_link(p) or os.readlink(win.extended(p)) != item['target']:
                         raise MigrationError('Link changed during cleanup.')
                     (os.rmdir if item['directory'] else os.unlink)(win.extended(p))
+                elif item['kind'] == 'socket':
+                    current = attrs(p)
+                    if Path(rel) != CODEX_UPDATER_SOCKET or current.st_size != 0 or (
+                            getattr(current, 'st_reparse_tag', None) != AF_UNIX or
+                            [current.st_dev, current.st_ino] != item['identity']):
+                        raise MigrationError('Codex updater socket changed during cleanup.')
+                    os.unlink(win.extended(p))
                 elif item['kind'] == 'dir':
                     if is_link(p):
                         raise MigrationError('Directory became a link during cleanup.')
@@ -497,7 +516,8 @@ class Engine:
         original = b if exists(b) else s
         self._assert_directory(original, job['source_identity'])
         expected = content(job['manifest'])
-        if content(snapshot(original, progress=self.progress)) != expected or content(snapshot(d, progress=self.progress)) != expected:
+        if (content(snapshot(original, progress=self.progress)) != expected or
+                content(snapshot(d, progress=self.progress)) != destination_content(job['manifest'])):
             raise MigrationError('Data changed after migration; automatic rollback refused. Both copies retained.')
         if exists(s) and is_link(s):
             if not os.path.samefile(win.extended(s), win.extended(d)):

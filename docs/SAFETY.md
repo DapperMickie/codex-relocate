@@ -4,7 +4,7 @@ Codex Relocate 0.1 is a Windows beta. Keep an independent backup of irreplaceabl
 
 ## Transaction
 
-1. **Plan:** reject system locations, existing destinations, path overlap, unsupported volumes, and paths that contain the tool, its working directory, or its journal. Known ChatGPT/Codex data roots require app processes to be closed. The sandbox service is not mistaken for an app process.
+1. **Plan:** reject system locations, existing destinations, path overlap, unsupported volumes, and paths that contain the tool, its working directory, or its journal. Known ChatGPT, Codex and T3 Code data roots require the relevant app processes to be closed. The sandbox service is not mistaken for an app process.
 2. **Copy:** hash a no-follow source inventory; copy into a new directory. Regular files use Windows CopyFile (including named streams). Directories receive protected copies of the source DACL, so they do not inherit broader destination-parent access rules. Owner/audit metadata is not replicated. Interrupted owned partial copies can be replaced from the still-verified source.
 3. **Verify:** compare source stability, all file/stream hashes, empty directories, link type and target. An unexpected entry or read failure stops the job.
 4. **Switch:** journal the intent, rename the original to a unique sibling, and create a junction at the original path. Verify the junction and perform a small write-through test. If junction creation fails, restore the original name when possible.
@@ -36,6 +36,7 @@ If source files changed during copy, resume refuses to combine versions. Keep bo
 - Stop all writers before migration/release. Process-name checks are a convenience, not a complete writer detector. There is no VSS snapshot or exclusive lock over the entire tree. Concurrent changes between checks remain possible; this is not designed for hostile, multi-user mutable directories.
 - Open-handle diagnostics use best-effort Windows handle enumeration in a 20-second child process. Undocumented API availability may vary; inaccessible processes and timeouts are reported. Readable handles do not necessarily block a rename, and absent handles do not prove safety.
 - Fixed local NTFS drives only; unsupported reparse tags, cloud placeholders, directory named streams and EFS encryption are rejected. Junctions and file/directory symlinks are preserved; creating symlinks can require Developer Mode or appropriate privileges. The utility does not elevate itself.
+- Codex's zero-byte Windows AF_UNIX updater socket is recorded and left in the original. The app can recreate it in the new location. Other unsupported reparse entries still stop migration.
 - No source/destination link ancestors. Already-relocated entries can be inspected; additional migration requires selecting the physical directory after considering existing references.
 - Existing destination trees are not merged. Hard-linked files are copied as independent files. File contents and named streams are verified; directory timestamps, audit rules, ownership, physical allocation, deduplication and compression layout are not promised to match.
 - Installation paths, WindowsApps, whole user profiles and drive roots are outside scope. Discovery is deliberately limited to known data locations, not an exhaustive map of every version's cache directories.
