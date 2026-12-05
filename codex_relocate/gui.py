@@ -27,6 +27,10 @@ TEXT = {
                      '关闭 Codex、ChatGPT、T3 Code 和本地 T3 服务。\n复制并切换两个目录，保留原件？\n\n'),
     'jobs': ('Recent migrations', '迁移记录'),
     'resume': ('Resume', '继续'),
+    'refresh': ('Refresh and resume', '更新快照并继续'),
+    'confirm_refresh': ('Verify the current source and reuse matching copied files?\n'
+                        'Conflicting staged entries will be kept separately.\n\n',
+                        '验证当前源目录并重用匹配的已复制文件？\n冲突的副本将单独保留。\n\n'),
     'release': ('Release space', '释放空间'),
     'rollback': ('Undo switch', '撤销切换'),
     'note': ('Close apps writing to the folder. The original is kept until you release it.',
@@ -111,7 +115,7 @@ class App:
         self.job_picker.pack(fill='x', ipady=3)
         row = ttk.Frame(shell)
         row.pack(fill='x', pady=8)
-        for key in ('resume', 'release', 'rollback'):
+        for key in ('resume', 'refresh', 'release', 'rollback'):
             self.button(row, key, lambda k=key: self.job_action(k)).pack(side='left', padx=(0, 7))
         self.output = tk.Text(shell, height=9, font=('Consolas', 10), bg='white', fg='#26334b',
                               relief='flat', padx=12, pady=10, wrap='word', state='disabled')

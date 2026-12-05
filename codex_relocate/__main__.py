@@ -25,7 +25,7 @@ def main():
     p.add_argument('destination')
     p = sub.add_parser('move-both', help='Move Codex and T3 under an existing destination parent')
     p.add_argument('parent')
-    for name in ('resume', 'release', 'rollback'):
+    for name in ('resume', 'refresh', 'release', 'rollback'):
         p = sub.add_parser(name)
         p.add_argument('job_id')
         if name in ('release', 'rollback'):

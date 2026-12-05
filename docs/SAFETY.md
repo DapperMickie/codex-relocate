@@ -29,7 +29,7 @@ One operation holds an exclusive lock within the chosen journal directory. Do no
 
 A process/power failure between creating an entry and recording its identity may leave an unrecognized empty destination, copy workspace or legacy partial file. The tool refuses to guess ownership. Preserve the journal and inspect the entry; do not delete original data just to make a retry pass. Power-loss durability depends on the filesystem and storage device; the journal flushes its files, but is not a distributed/ACID transaction.
 
-If source files changed during copy, resume refuses to combine versions. Keep both copies and start a fresh job into a different empty destination. If destination files changed after switch, automatic cleanup/undo also refuses. Resolve versions manually with a backup before removing the retained tree.
+If source files changed during copy, resume refuses to combine versions. For a job still in Copying, **Refresh and resume** can hash the current source and keep matching files already staged. Staged entries that differ or disappeared from the source go into a separate protected sibling directory. The old source stays in place until the refreshed copy verifies. If destination files changed after switch, automatic cleanup/undo also refuses. Resolve versions manually with a backup before removing the retained tree.
 
 ## Limits
 

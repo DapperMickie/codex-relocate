@@ -233,6 +233,28 @@ class MigrationTests(unittest.TestCase):
             self.move()
         self.assertLess(save.call_count, 10)
 
+    def test_refresh_reuses_matching_copies_and_preserves_conflicts(self):
+        (self.source / 'keep.txt').write_text('same')
+        (self.source / 'removed.txt').write_text('old')
+        with patch.object(self.engine, '_copy_tree', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.move()
+        for path in self.source.iterdir():
+            win.copy_file(path, self.dest / path.name)
+        kept_identity = identity(self.dest / 'keep.txt')
+        (self.source / 'hello.txt').write_text('new source data')
+        (self.source / 'removed.txt').unlink()
+        job_id = self.engine.jobs()[0]['id']
+        job = self.engine.refresh(job_id)
+        self.assertEqual(self.engine.load(job_id)['phase'], 'migrated')
+        self.assertEqual(job['manifest']['hello.txt']['size'], len('new source data'))
+        self.assertEqual(identity(self.dest / 'keep.txt'), kept_identity)
+        self.assertFalse((self.dest / 'removed.txt').exists())
+        self.assertEqual((self.source / 'hello.txt').read_text(), 'new source data')
+        quarantine, = self.root.glob('.relocate-refresh-kept-*')
+        self.assertEqual((quarantine / 'hello.txt').read_text(), 'hello')
+        self.assertEqual((quarantine / 'removed.txt').read_text(), 'old')
+
     def test_release_interruption_resumes_without_touching_target(self):
         (self.source / 'second.txt').write_text('second')
         job = self.move()
