@@ -255,6 +255,21 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual((quarantine / 'hello.txt').read_text(), 'hello')
         self.assertEqual((quarantine / 'removed.txt').read_text(), 'old')
 
+    def test_resume_before_switch_recopies_only_changed_file(self):
+        (self.source / 'keep.txt').write_text('same')
+        with patch.object(win, 'make_junction', side_effect=OSError('blocked switch')):
+            with self.assertRaises(OSError):
+                self.move()
+        job_id = self.engine.jobs()[0]['id']
+        self.assertEqual(self.engine.load(job_id)['phase'], 'switch_pending')
+        unchanged = identity(self.dest / 'keep.txt')
+        (self.source / 'hello.txt').write_text('edited')
+        with patch.object(win, 'copy_file', wraps=win.copy_file) as copy:
+            self.assertEqual(self.engine.resume(job_id)['phase'], 'migrated')
+        self.assertEqual([Path(call.args[0]).name for call in copy.call_args_list], ['hello.txt'])
+        self.assertEqual(identity(self.dest / 'keep.txt'), unchanged)
+        self.assertEqual((self.source / 'hello.txt').read_text(), 'edited')
+
     def test_release_interruption_resumes_without_touching_target(self):
         (self.source / 'second.txt').write_text('second')
         job = self.move()

@@ -20,7 +20,7 @@ One operation holds an exclusive lock within the chosen journal directory. Do no
 | State | Next action |
 | --- | --- |
 | `planned`, `copying` | Resume; a changed source refreshes a job still in Copying |
-| `switch_pending` | Resume; inspects whether the original has already been renamed |
+| `switch_pending` | Resume; refreshes changed files if the original has not been renamed |
 | `migrated` | Release space or Undo switch, before modifying either copy |
 | `releasing` | Release space again; already removed entries are accounted for |
 | `rollback_pending` | Resume to finish restoring the original name |
@@ -29,7 +29,7 @@ One operation holds an exclusive lock within the chosen journal directory. Do no
 
 A process/power failure between creating an entry and recording its identity may leave an unrecognized empty destination, copy workspace or legacy partial file. The tool refuses to guess ownership. Preserve the journal and inspect the entry; do not delete original data just to make a retry pass. Power-loss durability depends on the filesystem and storage device; the journal flushes its files, but is not a distributed/ACID transaction.
 
-If source files changed after an interrupted copy, **Resume** refreshes the snapshot and keeps matching files already staged. **Refresh and resume** explicitly forces that check. Staged entries that differ or disappeared from the source go into a separate protected sibling directory. The old source stays in place until the refreshed copy verifies. If destination files changed after switch, automatic cleanup/undo also refuses. Resolve versions manually with a backup before removing the retained tree.
+If source files changed after an interrupted copy or a blocked rename, **Resume** refreshes the snapshot and keeps matching files already staged. **Refresh and resume** explicitly forces that check. Staged entries that differ or disappeared from the source go into a separate protected sibling directory. The old source stays in place until the refreshed copy verifies. If destination files changed after switch, automatic cleanup/undo also refuses. Resolve versions manually with a backup before removing the retained tree.
 
 ## Limits
 

@@ -361,7 +361,7 @@ class Engine:
         # destination owned by this journal, keeping every mismatched entry.
         job_id = job['id']
         source, dest, backup = (Path(job[key]) for key in ('source', 'destination', 'backup'))
-        if job['phase'] != 'copying' or exists(backup):
+        if job['phase'] not in ('copying', 'switch_pending') or exists(backup):
             raise MigrationError('Only a copy that has never switched can be refreshed.')
         check_apps(source)
         self._assert_directory(source, job['source_identity'])
@@ -386,6 +386,10 @@ class Engine:
                 conflicts.add(Path(rel))
         top_conflicts = sorted(path for path in conflicts if not any(
             parent in conflicts for parent in path.parents))
+        # A retry interrupted while moving staged conflicts must resume
+        # through copying, even if this job was previously ready to switch.
+        if job['phase'] == 'switch_pending':
+            self.save(job, 'copying')
         if top_conflicts:
             self.checkpoint()
             kept = dest.parent / ('.relocate-refresh-kept-' + uuid.uuid4().hex)
@@ -407,14 +411,14 @@ class Engine:
         # before that atomic update leaves the original manifest usable.
         old_manifest = self.state_dir / self._manifest_name(job_id, previous_generation)
         old_manifest.unlink(missing_ok=True)
-        return self._resume(job)
+        return self._resume(job, repair=False)
 
     def _assert_directory(self, path, expected):
         no_link_ancestors(path)
         if not exists(path) or is_link(path) or identity(path) != expected:
             raise MigrationError('Directory identity changed; original data retained: ' + str(path))
 
-    def _resume(self, job):
+    def _resume(self, job, repair=True):
         s, d, b = (full(job[k]) for k in ('source', 'destination', 'backup'))
         check_apps(s)
         if job['phase'] in ('migrated', 'released', 'rolled_back', 'releasing'):
@@ -436,8 +440,12 @@ class Engine:
             self._recover_partial(job, d)  # Backward compatibility with older jobs.
             self._copy_tree(job, s, d)
             self.progress('Verifying source and destination SHA-256…')
-            if snapshot(s, progress=self.report) != job['manifest']:
-                raise MigrationError('Source changed during copy; no switch performed.')
+            current = snapshot(s, progress=self.report)
+            if current != job['manifest']:
+                if repair:
+                    self.report('Source changed during copy. Reusing the files that still match.')
+                    return self._refresh(job, current)
+                raise MigrationError('Source kept changing after retry. Close apps writing to the source, then Resume.')
             if content(snapshot(d, progress=self.report)) != destination_content(job['manifest']):
                 raise MigrationError('Destination verification failed; no switch performed.')
             self.save(job, 'switch_pending')
@@ -449,7 +457,11 @@ class Engine:
             original = b if exists(b) else s
             self._assert_directory(original, job['source_identity'])
             if not verified:
-                if content(snapshot(original, progress=self.report)) != content(job['manifest']):
+                current = snapshot(original, progress=self.report)
+                if content(current) != content(job['manifest']):
+                    if repair and original == s:
+                        self.report('Source changed before switch. Reusing the files that still match.')
+                        return self._refresh(job, current)
                     raise MigrationError('Original changed before switch.')
                 if content(snapshot(d, progress=self.report)) != destination_content(job['manifest']):
                     raise MigrationError('Destination changed before switch.')
