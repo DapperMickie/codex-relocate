@@ -1,11 +1,11 @@
 # Safety and recovery
 
-Codex Relocate 0.1 is a Windows beta. Keep an independent backup of irreplaceable work. This tool provides verification and conservative failure handling, not a backup service or an atomic filesystem snapshot.
+Codex Relocate is a Windows beta. Keep an independent backup of irreplaceable work. This tool provides verification and conservative failure handling, not a backup service or an atomic filesystem snapshot.
 
 ## Transaction
 
 1. **Plan:** reject system locations, existing destinations, path overlap, unsupported volumes, and paths that contain the tool, its working directory, or its journal. Known ChatGPT, Codex and T3 Code data roots require the relevant app processes to be closed. The sandbox service is not mistaken for an app process.
-2. **Copy:** hash a no-follow source inventory; copy into a new directory. Regular files use Windows CopyFile (including named streams). Directories receive protected copies of the source DACL, so they do not inherit broader destination-parent access rules. Owner/audit metadata is not replicated. Interrupted owned partial copies can be replaced from the still-verified source.
+2. **Copy:** hash a no-follow source inventory; copy into a new directory. Regular files use Windows CopyFile (including named streams). Directories receive protected copies of the source DACL, so they do not inherit broader destination-parent access rules. Owner/audit metadata is not replicated. Files copy in bounded batches through a protected, journal-owned workspace. The journal records workspace identity once. The complete destination and original are verified before switching.
 3. **Verify:** compare source stability, all file/stream hashes, empty directories, link type and target. An unexpected entry or read failure stops the job.
 4. **Switch:** journal the intent, rename the original to a unique sibling, and create a junction at the original path. Verify the junction and perform a small write-through test. If junction creation fails, restore the original name when possible.
 5. **Retain:** do not automatically delete the original. The UI makes the next operation explicit.
@@ -15,7 +15,7 @@ One operation holds an exclusive lock within the chosen journal directory. Do no
 
 ## Interrupted jobs
 
-Keep the journal directory and both data locations. Open the utility independently, select the job, and choose **Resume**. If interrupted during release, choose **Release space** again.
+**Pause safely** stops at the next batch or verification checkpoint. Close the window to request the same pause and exit once the current batch finishes. Keep the journal directory and both data locations. Open the utility independently, select the job, and choose **Resume**. If interrupted during release, choose **Release space** again.
 
 | State | Next action |
 | --- | --- |
@@ -27,7 +27,7 @@ Keep the journal directory and both data locations. Open the utility independent
 | `released` | Use the destination; the old path is a junction |
 | `rolled_back` | Use the original; the destination copy is retained |
 
-A process/power failure between creating an entry and recording its identity may leave an unrecognized empty destination or partial file. The tool refuses to guess ownership. Preserve the journal and inspect the entry; do not delete original data just to make a retry pass. Power-loss durability depends on the filesystem and storage device; the journal flushes its files, but is not a distributed/ACID transaction.
+A process/power failure between creating an entry and recording its identity may leave an unrecognized empty destination, copy workspace or legacy partial file. The tool refuses to guess ownership. Preserve the journal and inspect the entry; do not delete original data just to make a retry pass. Power-loss durability depends on the filesystem and storage device; the journal flushes its files, but is not a distributed/ACID transaction.
 
 If source files changed during copy, resume refuses to combine versions. Keep both copies and start a fresh job into a different empty destination. If destination files changed after switch, automatic cleanup/undo also refuses. Resolve versions manually with a backup before removing the retained tree.
 

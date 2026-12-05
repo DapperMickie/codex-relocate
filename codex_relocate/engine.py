@@ -1,7 +1,9 @@
 """A journaled copy / verify / switch / explicit-release transaction."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
+from itertools import islice
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +25,10 @@ CODEX_RUNTIME_SOCKETS = {
 
 
 class MigrationError(RuntimeError):
+    pass
+
+
+class MigrationPaused(MigrationError):
     pass
 
 
@@ -79,58 +85,60 @@ def snapshot(root, hashes=True, progress=lambda message: None):
     if is_link(root):
         raise MigrationError('Root is already a link; inspect its real location first.')
     result = {}
-    stack = [Path(win.extended(root))]
-    base = stack[0]
-    count = 0
-    while stack:
-        directory = stack.pop()
-        with os.scandir(directory) as iterator:
-            entries = list(iterator)
-        for e in entries:
-            p = Path(e.path)
-            rel = str(p.relative_to(base))
-            s = os.lstat(p)
-            if s.st_file_attributes & REPARSE:
-                tag = s.st_reparse_tag
-                if tag == AF_UNIX and Path(rel) in CODEX_RUNTIME_SOCKETS and s.st_size == 0:
-                    result[rel] = {'kind': 'socket', 'identity': [s.st_dev, s.st_ino]}
-                    continue
-                if tag not in (JUNCTION, SYMLINK):
-                    raise MigrationError('Unsupported reparse point (cloud placeholder or mount): ' + rel)
-                target = os.readlink(p)
-                if tag == SYMLINK and not os.path.isabs(target):
-                    resolved = full(root / rel).parent / target
-                    if not inside(full(resolved), root):
-                        raise MigrationError('Relative link escapes source; relocate it manually: ' + rel)
-                result[rel] = {'kind': 'link', 'tag': tag, 'target': target,
-                               'directory': bool(s.st_file_attributes & 0x10)}
-            elif stat.S_ISDIR(s.st_mode):
-                # Directory ADS are uncommon; fail rather than silently drop them.
-                if win.streams(p):
-                    raise MigrationError('Directory has named streams; not supported: ' + rel)
-                result[rel] = {'kind': 'dir'}
-                stack.append(p)
-            elif stat.S_ISREG(s.st_mode):
-                if s.st_file_attributes & 0x4000:
-                    raise MigrationError('EFS-encrypted files are not supported: ' + rel)
-                item = {'kind': 'file', 'size': s.st_size, 'mtime_ns': s.st_mtime_ns,
-                        'readonly': bool(s.st_file_attributes & 1), 'streams': {}}
-                if hashes:
-                    item['sha256'] = digest(p)
-                for name, size in win.streams(p):
-                    item['streams'][name] = {'size': size}
-                    if hashes:
-                        item['streams'][name]['sha256'] = digest(str(p) + name)
-                # Detect writes during hashing. External writers must still be closed.
-                after = os.stat(p, follow_symlinks=False)
-                if (after.st_size, after.st_mtime_ns, after.st_ino) != (s.st_size, s.st_mtime_ns, s.st_ino):
-                    raise MigrationError('File changed while reading: ' + rel)
-                result[rel] = item
-                count += 1
-                if count % 250 == 0:
-                    progress('Verified {} files…'.format(count))
-            else:
-                raise MigrationError('Unsupported filesystem entry: ' + rel)
+    base = Path(win.extended(root))
+
+    def entries():
+        stack = [base]
+        while stack:
+            with os.scandir(stack.pop()) as directory:
+                for entry in directory:
+                    path = Path(entry.path)
+                    info = os.lstat(path)
+                    if stat.S_ISDIR(info.st_mode) and not info.st_file_attributes & REPARSE:
+                        stack.append(path)
+                    yield path, str(path.relative_to(base)), info
+
+    def inspect(entry):
+        path, rel, info = entry
+        attributes = info.st_file_attributes
+        if attributes & REPARSE:
+            tag = info.st_reparse_tag
+            if tag == AF_UNIX and Path(rel) in CODEX_RUNTIME_SOCKETS and info.st_size == 0:
+                return rel, {'kind': 'socket', 'identity': [info.st_dev, info.st_ino]}
+            if tag not in (JUNCTION, SYMLINK):
+                raise MigrationError('Unsupported reparse point (cloud placeholder or mount): ' + rel)
+            target = os.readlink(path)
+            if tag == SYMLINK and not os.path.isabs(target):
+                resolved = (root / rel).parent / target
+                if not inside(resolved, root):
+                    raise MigrationError('Relative link escapes source; relocate it manually: ' + rel)
+            return rel, {'kind': 'link', 'tag': tag, 'target': target, 'directory': bool(attributes & 0x10)}
+        if stat.S_ISDIR(info.st_mode):
+            if win.streams(path):
+                raise MigrationError('Directory has named streams; not supported: ' + rel)
+            return rel, {'kind': 'dir'}
+        if not stat.S_ISREG(info.st_mode):
+            raise MigrationError('Unsupported filesystem entry: ' + rel)
+        if attributes & 0x4000:
+            raise MigrationError('EFS-encrypted files are not supported: ' + rel)
+        item = {'kind': 'file', 'size': info.st_size, 'mtime_ns': info.st_mtime_ns,
+                'readonly': bool(attributes & 1), 'streams': {}}
+        if hashes:
+            item['sha256'] = digest(path)
+        for name, size in win.streams(path):
+            item['streams'][name] = {'size': size}
+            if hashes:
+                item['streams'][name]['sha256'] = digest(str(path) + name)
+        after = os.stat(path, follow_symlinks=False)
+        if (after.st_size, after.st_mtime_ns, after.st_ino) != (info.st_size, info.st_mtime_ns, info.st_ino):
+            raise MigrationError('File changed while reading: ' + rel)
+        return rel, item
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = entries()
+        while batch := list(islice(pending, 256)):
+            result.update(pool.map(inspect, batch))
+            progress(('Verified' if hashes else 'Scanned') + ' {:,} entries…'.format(len(result)))
     if win.streams(root):
         raise MigrationError('Root directory has named streams; not supported.')
     return result
@@ -219,11 +227,20 @@ def validate_paths(source, destination, state_dir):
 
 
 class Engine:
-    def __init__(self, state_dir=None, progress=None):
+    def __init__(self, state_dir=None, progress=None, paused=None):
         self.state_dir = full(state_dir or Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'CodexRelocate' / 'jobs')
         self.state_dir.mkdir(parents=True, exist_ok=True)
         no_link_ancestors(self.state_dir)
         self.progress = progress or (lambda message: None)
+        self.paused = paused or (lambda: False)
+
+    def checkpoint(self):
+        if self.paused():
+            raise MigrationPaused('Paused safely. Use Resume for a saved move or Release space for paused cleanup.')
+
+    def report(self, message):
+        self.checkpoint()
+        self.progress(message)
 
     @contextmanager
     def locked(self):
@@ -243,11 +260,12 @@ class Engine:
                 f.seek(0)
                 msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
-    def load(self, job_id):
+    def load(self, job_id, include_manifest=True):
         if len(job_id) != 32 or any(c not in '0123456789abcdef' for c in job_id):
             raise MigrationError('Invalid job ID.')
         j = json.loads((self.state_dir / (job_id + '.json')).read_text(encoding='utf-8'))
-        j['manifest'] = json.loads((self.state_dir / (job_id + '.manifest')).read_text(encoding='utf-8'))
+        if include_manifest:
+            j['manifest'] = json.loads((self.state_dir / (job_id + '.manifest')).read_text(encoding='utf-8'))
         if j['id'] != job_id or j['schema'] != 1:
             raise MigrationError('Unknown journal schema.')
         s, d, b = (full(j[k]) for k in ('source', 'destination', 'backup'))
@@ -265,7 +283,7 @@ class Engine:
         atomic_json(self.state_dir / (job['id'] + '.json'), {k: v for k, v in job.items() if k != 'manifest'})
 
     def jobs(self):
-        return sorted([self.load(p.stem) for p in self.state_dir.glob('*.json')],
+        return sorted([self.load(p.stem, include_manifest=False) for p in self.state_dir.glob('*.json')],
                       key=lambda x: x['updated_at'], reverse=True)
 
     def migrate_desktop_data(self, parent):
@@ -298,8 +316,8 @@ class Engine:
             return self._migrate(source, destination)
 
     def _migrate(self, source, destination):
-        self.progress('Hashing source (including named streams)…')
-        manifest = snapshot(source, progress=self.progress)
+        self.report('Hashing source (including named streams)…')
+        manifest = snapshot(source, progress=self.report)
         size = summary(manifest)['bytes']
         if shutil.disk_usage(destination.parent).free < size + max(64 * 1024 * 1024, size // 100):
             raise MigrationError('Not enough destination space (includes a safety margin).')
@@ -310,7 +328,6 @@ class Engine:
                'free_before': shutil.disk_usage(source.anchor).free}
         self.save(job, 'planned')
         return self._resume(job)
-
 
     def resume(self, job_id):
         with self.locked():
@@ -336,68 +353,30 @@ class Engine:
             job['destination_identity'] = identity(d)
             self.save(job, 'copying')
         self._assert_directory(d, job['destination_identity'])
+        verified = False
         if job['phase'] == 'copying':
             self._assert_directory(s, job['source_identity'])
             win.copy_acl(s, d)
-            if snapshot(s, progress=self.progress) != job['manifest']:
-                raise MigrationError('Source changed. Keep this job as evidence and start with a new destination.')
-            self._recover_partial(job, d)
-            self.progress('Copying; source remains untouched…')
-            # A file becomes visible at its final name only after CopyFile and
-            # content verification succeed. Owned partial copies are resumable.
-            for rel, item in sorted(job['manifest'].items(), key=lambda kv: (len(Path(kv[0]).parts), kv[0])):
-                if item['kind'] == 'socket':
-                    self.progress('Leaving the transient Codex socket in the original: {}'.format(rel))
-                    continue
-                src, dst = s / rel, d / rel
-                if exists(dst):
-                    if item['kind'] == 'dir' and not is_link(dst) and Path(win.extended(dst)).is_dir():
-                        continue
-                    if item['kind'] == 'link' and is_link(dst) and os.readlink(win.extended(dst)) == item['target']:
-                        continue
-                    if item['kind'] == 'file' and not is_link(dst) and digest(dst) == item['sha256']:
-                        continue
-                    raise MigrationError('Incomplete/conflicting destination entry retained: ' + rel)
-                if item['kind'] == 'dir':
-                    os.mkdir(win.extended(dst))
-                    win.copy_acl(src, dst)
-                elif item['kind'] == 'link':
-                    if item['tag'] == JUNCTION:
-                        target = item['target']
-                        if target.startswith('\\\\?\\'):
-                            target = target[4:]
-                        win.make_junction(dst, target)
-                    else:
-                        os.symlink(item['target'], win.extended(dst), target_is_directory=item['directory'])
-                else:
-                    partial = d.parent / ('.relocate-part-' + job['id'])
-                    with open(win.extended(partial), 'xb'):
-                        pass
-                    job['partial_identity'] = identity(partial)
-                    self.save(job)
-                    # The temporary sibling must not inherit broad target-parent
-                    # access while it holds private application state.
-                    win.copy_acl(src, partial)
-                    win.copy_file(src, partial, overwrite=True)
-                    if digest(partial) != item['sha256']:
-                        raise MigrationError('Copied file hash mismatch; original retained: ' + rel)
-                    os.rename(win.extended(partial), win.extended(dst))
-                    job.pop('partial_identity', None)
-                    self.save(job)
+            self._recover_partial(job, d)  # Backward compatibility with older jobs.
+            self._copy_tree(job, s, d)
             self.progress('Verifying source and destination SHA-256…')
-            if snapshot(s, progress=self.progress) != job['manifest']:
+            if snapshot(s, progress=self.report) != job['manifest']:
                 raise MigrationError('Source changed during copy; no switch performed.')
-            if content(snapshot(d, progress=self.progress)) != destination_content(job['manifest']):
+            if content(snapshot(d, progress=self.report)) != destination_content(job['manifest']):
                 raise MigrationError('Destination verification failed; no switch performed.')
             self.save(job, 'switch_pending')
+            verified = True
         if job['phase'] == 'switch_pending':
+            self.checkpoint()
+            check_apps(s)
             # Re-verify on every attempt, including after an interrupted switch.
             original = b if exists(b) else s
             self._assert_directory(original, job['source_identity'])
-            if content(snapshot(original, progress=self.progress)) != content(job['manifest']):
-                raise MigrationError('Original changed before switch.')
-            if content(snapshot(d, progress=self.progress)) != destination_content(job['manifest']):
-                raise MigrationError('Destination changed before switch.')
+            if not verified:
+                if content(snapshot(original, progress=self.report)) != content(job['manifest']):
+                    raise MigrationError('Original changed before switch.')
+                if content(snapshot(d, progress=self.report)) != destination_content(job['manifest']):
+                    raise MigrationError('Destination changed before switch.')
             if not exists(b):
                 try:
                     os.rename(win.extended(s), win.extended(b))
@@ -418,6 +397,82 @@ class Engine:
             self.progress('Switched. Original retained. Choose Release space after checking your files.')
         return job
 
+    def _stage(self, job, destination):
+        # The protected destination DACL is in place before the workspace is
+        # created. Record directory ownership once, before writing any data.
+        stage = destination / ('.relocate-copy-' + job['id'])
+        if stage.name in job['manifest']:
+            raise MigrationError('Source contains the reserved copy workspace name.')
+        if not exists(stage):
+            os.mkdir(win.extended(stage))
+            job['copy_stage_identity'] = identity(stage)
+            self.save(job)
+        self._assert_directory(stage, job.get('copy_stage_identity'))
+        for entry in os.scandir(win.extended(stage)):
+            path = Path(entry.path)
+            if path.suffix != '.part' or not path.stem.isascii() or not path.stem.isdecimal() or (
+                    int(path.stem) >= len(job['manifest']) or is_link(path) or not entry.is_file(follow_symlinks=False)):
+                raise MigrationError('Unexpected copy workspace entry; preserved: ' + str(path))
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            os.unlink(path)
+        return stage
+
+    def _copy_tree(self, job, source, destination):
+        self.report('Preparing protected copy workspace…')
+        stage = self._stage(job, destination)
+        files = []
+        entries = sorted(job['manifest'].items(), key=lambda pair: pair[0].count(os.sep))
+        for index, (rel, item) in enumerate(entries):
+            self.checkpoint()
+            if item['kind'] == 'socket':
+                continue
+            src, dst = source / rel, destination / rel
+            if item['kind'] == 'file':
+                files.append((src, dst, stage / (str(index) + '.part'), item))
+                continue
+            if exists(dst):
+                if item['kind'] == 'dir' and not is_link(dst) and Path(win.extended(dst)).is_dir():
+                    continue
+                if item['kind'] == 'link' and is_link(dst) and os.readlink(win.extended(dst)) == item['target']:
+                    continue
+                raise MigrationError('Incomplete/conflicting destination entry retained: ' + rel)
+            if item['kind'] == 'dir':
+                os.mkdir(win.extended(dst))
+                win.copy_acl(src, dst)
+            elif item['tag'] == JUNCTION:
+                target = item['target']
+                win.make_junction(dst, target.removeprefix('\\\\?\\'))
+            else:
+                os.symlink(item['target'], win.extended(dst), target_is_directory=item['directory'])
+
+        def copy_one(args):
+            self.checkpoint()
+            src, dst, partial, item = args
+            if exists(dst):
+                if is_link(dst) or not Path(win.extended(dst)).is_file() or attrs(dst).st_size != item['size']:
+                    raise MigrationError('Incomplete/conflicting destination entry retained: ' + str(dst))
+                # Completed files are re-hashed with their named streams in the
+                # final verification pass, including after a resumed copy.
+                return
+            with open(win.extended(partial), 'xb'):
+                pass
+            win.copy_acl(src, partial)
+            win.copy_file(src, partial, overwrite=True)
+            # Publish into the private destination only; the full file/stream
+            # verification must pass before any source path is switched.
+            os.rename(win.extended(partial), win.extended(dst))
+
+        completed = 0
+        self.report('Copying 0 / {:,} files…'.format(len(files)))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = iter(files)
+            while batch := list(islice(jobs, 128)):
+                for _ in pool.map(copy_one, batch):
+                    completed += 1
+                self.report('Copying {:,} / {:,} files…'.format(completed, len(files)))
+        os.rmdir(win.extended(stage))
+        job.pop('copy_stage_identity', None)
+
     def _recover_partial(self, job, destination):
         partial = destination.parent / ('.relocate-part-' + job['id'])
         if exists(partial):
@@ -426,7 +481,6 @@ class Engine:
             os.chmod(win.extended(partial), stat.S_IWRITE | stat.S_IREAD)
             os.unlink(win.extended(partial))
         job.pop('partial_identity', None)
-        self.save(job)
 
     def _write_probe(self, source, destination):
         name = '.relocate-probe-' + uuid.uuid4().hex
@@ -460,20 +514,24 @@ class Engine:
             check_apps(job['source'])
             s, d, b = self._check_switched(job)
             self.progress('Rechecking destination and retained original before release…')
-            if content(snapshot(d, progress=self.progress)) != destination_content(job['manifest']):
+            if content(snapshot(d, progress=self.report)) != destination_content(job['manifest']):
                 raise MigrationError('Destination changed since migration. Original retained; automatic release refused.')
-            remaining = snapshot(b, progress=self.progress) if exists(b) else {}
+            remaining = snapshot(b, progress=self.report) if exists(b) else {}
             baseline = content(job['manifest'])
             if any(baseline.get(p) != v for p, v in content(remaining).items()):
                 raise MigrationError('Retained original contains changed/unexpected entries; nothing removed.')
             if job['phase'] == 'migrated' and content(remaining) != baseline:
                 raise MigrationError('Original is missing entries; automatic release refused.')
+            self.checkpoint()
             self.save(job, 'releasing')
             # Every path originates in the verified no-follow inventory. Child
             # entries go first; rmdir on a junction removes only its entry.
-            for rel in sorted(remaining, key=lambda p: len(Path(p).parts), reverse=True):
-                p = b / rel
-                if not inside(p, b) or p == b:
+            for index, rel in enumerate(sorted(remaining, key=lambda p: p.count(os.sep), reverse=True)):
+                if index % 250 == 0:
+                    self.report('Releasing {:,} / {:,} entries…'.format(index, len(remaining)))
+                relative = Path(rel)
+                p = b / relative
+                if relative.anchor or '..' in relative.parts or not relative.parts:
                     raise MigrationError('Cleanup path escaped its staging directory.')
                 item = remaining[rel]
                 if item['kind'] == 'link':
@@ -519,8 +577,8 @@ class Engine:
         original = b if exists(b) else s
         self._assert_directory(original, job['source_identity'])
         expected = content(job['manifest'])
-        if (content(snapshot(original, progress=self.progress)) != expected or
-                content(snapshot(d, progress=self.progress)) != destination_content(job['manifest'])):
+        if (content(snapshot(original, progress=self.report)) != expected or
+                content(snapshot(d, progress=self.report)) != destination_content(job['manifest'])):
             raise MigrationError('Data changed after migration; automatic rollback refused. Both copies retained.')
         if exists(s) and is_link(s):
             if not os.path.samefile(win.extended(s), win.extended(d)):

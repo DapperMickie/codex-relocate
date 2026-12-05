@@ -1,6 +1,7 @@
 """Small Windows API boundary; no shell-built filesystem commands."""
 import ctypes as c
 from ctypes import wintypes as w
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -89,38 +90,59 @@ def make_junction(link, target):
             k.CloseHandle(h)
 
 
+@lru_cache(maxsize=1)
+def _copy_api():
+    func = kernel().CopyFileW
+    func.argtypes = [w.LPCWSTR, w.LPCWSTR, w.BOOL]
+    return func
+
+
 def copy_file(source, destination, overwrite=False):
     # CopyFile preserves NTFS named streams; the engine hashes them too.
-    k = kernel()
-    k.CopyFileW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.BOOL]
-    if not k.CopyFileW(extended(source), extended(destination), not overwrite):
+    if not _copy_api()(extended(source), extended(destination), not overwrite):
         raise c.WinError(c.get_last_error())
+
+
+@lru_cache(maxsize=1)
+def _security_api():
+    api = c.WinDLL('advapi32', use_last_error=True)
+    api.GetFileSecurityW.argtypes = [w.LPCWSTR, w.DWORD, c.c_void_p, w.DWORD, c.POINTER(w.DWORD)]
+    api.SetFileSecurityW.argtypes = [w.LPCWSTR, w.DWORD, c.c_void_p]
+    return api
 
 
 def copy_acl(source, destination):
-    """Keep source access rules instead of inheriting a broader target ACL."""
-    a = c.WinDLL('advapi32', use_last_error=True)
-    a.GetFileSecurityW.argtypes = [w.LPCWSTR, w.DWORD, c.c_void_p, w.DWORD, c.POINTER(w.DWORD)]
-    a.SetFileSecurityW.argtypes = [w.LPCWSTR, w.DWORD, c.c_void_p]
+    # Preserve the source DACL instead of inheriting broader permissions.
+    api = _security_api()
+    source = extended(source)
     needed = w.DWORD()
-    a.GetFileSecurityW(extended(source), 4, None, 0, c.byref(needed))
-    if not needed.value:
+    buf = c.create_string_buffer(1024)
+    if not api.GetFileSecurityW(source, 4, buf, len(buf), c.byref(needed)):
+        if c.get_last_error() != 122 or needed.value <= len(buf):
+            raise c.WinError(c.get_last_error())
+        buf = c.create_string_buffer(needed.value)
+        if not api.GetFileSecurityW(source, 4, buf, len(buf), c.byref(needed)):
+            raise c.WinError(c.get_last_error())
+    if not api.SetFileSecurityW(extended(destination), 0x80000004, buf):
         raise c.WinError(c.get_last_error())
-    buf = c.create_string_buffer(needed.value)
-    if not a.GetFileSecurityW(extended(source), 4, buf, len(buf), c.byref(needed)):
-        raise c.WinError(c.get_last_error())
-    if not a.SetFileSecurityW(extended(destination), 0x80000004, buf):
-        raise c.WinError(c.get_last_error())
+
+
+class StreamData(c.Structure):
+    _fields_ = [('size', c.c_longlong), ('name', w.WCHAR * 296)]
+
+
+@lru_cache(maxsize=1)
+def _streams_api():
+    api = kernel()
+    api.FindFirstStreamW.argtypes = [w.LPCWSTR, c.c_int, c.POINTER(StreamData), w.DWORD]
+    api.FindFirstStreamW.restype = w.HANDLE
+    api.FindNextStreamW.argtypes = [w.HANDLE, c.POINTER(StreamData)]
+    api.FindClose.argtypes = [w.HANDLE]
+    return api
 
 
 def streams(path):
-    class StreamData(c.Structure):
-        _fields_ = [('size', c.c_longlong), ('name', w.WCHAR * 296)]
-    k = kernel()
-    k.FindFirstStreamW.argtypes = [w.LPCWSTR, c.c_int, c.POINTER(StreamData), w.DWORD]
-    k.FindFirstStreamW.restype = w.HANDLE
-    k.FindNextStreamW.argtypes = [w.HANDLE, c.POINTER(StreamData)]
-    k.FindClose.argtypes = [w.HANDLE]
+    k = _streams_api()
     data = StreamData()
     h = k.FindFirstStreamW(extended(path), 0, c.byref(data), 0)
     if h == c.c_void_p(-1).value:

@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
 from .discovery import candidates, scan
-from .engine import Engine
+from .engine import Engine, MigrationPaused
 from .windows import diagnose
 
 TEXT = {
@@ -39,8 +39,8 @@ TEXT = {
                         '重新校验两份数据后永久删除保留的旧副本？\n释放后无法直接撤销切换。\n\n'),
     'confirm_rollback': ('Restore the original path from the retained original?\nThe destination copy stays.\n\n',
                          '用保留的旧副本恢复原路径？\n目标盘副本仍会保留。\n\n'),
-    'busy_close': ('An operation is running. Keep this window open until it finishes.',
-                   '正在处理，请保持此窗口打开直至操作结束。'),
+    'pause': ('Pause safely', '安全暂停'),
+    'pausing': ('Pausing at the next safe checkpoint…', '将在下一个安全检查点暂停…'),
     'choose_job': ('Select a migration first.', '请先选择一条迁移记录。'),
     'diagnostic_note': ('Open handles are evidence, not proof of a blocking lock. Close the named app normally; '
                         'this tool never kills processes. A blank list is not a guarantee.',
@@ -64,7 +64,10 @@ class App:
         self.status = tk.StringVar()
         self.events = queue.Queue()
         self.busy = False
-        self.engine = Engine(state_dir, lambda msg: self.events.put(('progress', msg)))
+        self.pause_requested = threading.Event()
+        self.close_requested = False
+        self.engine = Engine(state_dir, lambda msg: self.events.put(('progress', msg)),
+                             paused=self.pause_requested.is_set)
         self.translated = []
         self.actions = []
         root.title('Codex & T3 Relocate')
@@ -119,6 +122,9 @@ class App:
         footer.pack(fill='x', pady=(8, 0))
         ttk.Label(footer, textvariable=self.status, style='Muted.TLabel').pack(side='left')
         ttk.Label(footer, text='v' + __version__ + ' · beta', style='Muted.TLabel').pack(side='right')
+        self.pause_button = ttk.Button(footer, command=self.pause, state='disabled')
+        self.pause_button.pack(side='right', padx=8)
+        self.translated.append((self.pause_button, 'pause'))
         self.translate()
         self.refresh_jobs()
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -164,6 +170,8 @@ class App:
         if self.busy:
             return
         self.busy = True
+        self.pause_requested.clear()
+        self.pause_button.configure(state='normal')
         self.status.set('Working…' if self.language.get() == 'English' else '正在处理…')
         for button in self.actions:
             button.configure(state='disabled')
@@ -171,6 +179,8 @@ class App:
         def work():
             try:
                 self.events.put(('done', function()))
+            except MigrationPaused as exc:
+                self.events.put(('paused', str(exc)))
             except Exception as exc:
                 self.events.put(('error', str(exc)))
         threading.Thread(target=work, daemon=False).start()
@@ -180,9 +190,11 @@ class App:
             while True:
                 kind, value = self.events.get_nowait()
                 if kind == 'progress':
-                    self.status.set(value[:100])
+                    if not self.pause_requested.is_set():
+                        self.status.set(value[:100])
                 else:
                     self.busy = False
+                    self.pause_button.configure(state='disabled')
                     self.bar.stop()
                     for button in self.actions:
                         button.configure(state='normal')
@@ -190,10 +202,15 @@ class App:
                     if kind == 'error':
                         self.log('Error: ' + value)
                         messagebox.showerror('Codex & T3 Relocate', value)
+                    elif kind == 'paused':
+                        self.log(value)
                     else:
                         if isinstance(value, dict):
                             value = {k: v for k, v in value.items() if k != 'manifest'}
                         self.log(self.describe(value))
+                    if self.close_requested:
+                        self.root.destroy()
+                        return
                     self.refresh_jobs()
         except queue.Empty:
             pass
@@ -246,7 +263,7 @@ class App:
 
     def check_size(self):
         path = self.source.get()
-        self.run(lambda: scan(path))
+        self.run(lambda: scan(path, progress=self.engine.report))
 
     def check_handles(self):
         path = self.source.get()
@@ -290,9 +307,15 @@ class App:
             return
         self.run(lambda: getattr(self.engine, action)(job['id']))
 
+    def pause(self):
+        self.pause_requested.set()
+        self.pause_button.configure(state='disabled')
+        self.status.set(self.t('pausing'))
+
     def close(self):
         if self.busy:
-            messagebox.showinfo('Codex & T3 Relocate', self.t('busy_close'))
+            self.close_requested = True
+            self.pause()
         else:
             self.root.after_cancel(self.poll_id)
             self.root.destroy()

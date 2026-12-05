@@ -16,7 +16,10 @@ It leaves the original paths available through NTFS junctions.
    Each completed move has its own recovery record. Select it to choose
    **Release space** or **Undo switch**. If the second move fails, any first
    move remains in Recent migrations and its original is still available.
-   Use **Resume** for an interrupted individual migration.
+   Use **Pause safely** to stop at a checkpoint and **Resume** to continue
+   an interrupted move. For interrupted cleanup, choose **Release space** again.
+   Keep the apps closed if you plan to resume the same copy. If the original
+   changes, verification stops before switching the path.
 
 The CLI equivalent is `python run.py move-both "D:\AI-Data"`. Source
 paths use `CODEX_HOME` (or `%USERPROFILE%\.codex`) and

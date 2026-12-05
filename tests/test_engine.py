@@ -7,7 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from codex_relocate import windows as win
-from codex_relocate.engine import Engine, MigrationError, content, snapshot, exists, is_link, full
+from codex_relocate.engine import (
+    Engine, MigrationError, MigrationPaused, content, snapshot, exists, full, identity, is_link,
+)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows filesystem integration tests')
@@ -191,6 +193,46 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.engine.resume(job['id'])['phase'], 'migrated')
         self.assertEqual((self.dest / 'hello.txt').read_text(), 'hello')
 
+    def test_cancel_during_copy_leaves_source_and_resumes(self):
+        (self.source / 'second.txt').write_text('second')
+        original = win.copy_file
+        paused = False
+
+        def pause_after_copy(source, destination, **kwargs):
+            nonlocal paused
+            original(source, destination, **kwargs)
+            paused = True
+
+        self.engine.paused = lambda: paused
+        with patch.object(win, 'copy_file', side_effect=pause_after_copy):
+            with self.assertRaises(MigrationPaused):
+                self.move()
+        self.assertFalse(is_link(self.source))
+        self.assertEqual((self.source / 'hello.txt').read_text(), 'hello')
+        paused = False
+        job = self.engine.jobs()[0]
+        self.assertEqual(self.engine.resume(job['id'])['phase'], 'migrated')
+
+    def test_resume_removes_only_a_journal_owned_legacy_partial(self):
+        with patch.object(self.engine, '_copy_tree', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.move()
+        job = self.engine.load(self.engine.jobs()[0]['id'])
+        partial = self.dest.parent / ('.relocate-part-' + job['id'])
+        partial.write_bytes(b'old partial file')
+        job['partial_identity'] = identity(partial)
+        self.engine.save(job)
+        self.assertEqual(self.engine.resume(job['id'])['phase'], 'migrated')
+        self.assertFalse(partial.exists())
+        self.assertEqual((self.source / 'hello.txt').read_text(), 'hello')
+
+    def test_copy_journal_writes_are_constant(self):
+        for index in range(140):
+            (self.source / f'{index}.txt').write_text('entry')
+        with patch.object(self.engine, 'save', wraps=self.engine.save) as save:
+            self.move()
+        self.assertLess(save.call_count, 10)
+
     def test_release_interruption_resumes_without_touching_target(self):
         (self.source / 'second.txt').write_text('second')
         job = self.move()
@@ -276,7 +318,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_corrupted_copy_prevents_switch(self):
         def corrupt(s, d, **kwargs):
-            Path(d).write_text('wrong content')
+            Path(d).write_text('other')
         with patch('codex_relocate.windows.copy_file', side_effect=corrupt):
             with self.assertRaises(MigrationError):
                 self.move()

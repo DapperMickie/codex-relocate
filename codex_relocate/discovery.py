@@ -33,10 +33,10 @@ def candidates():
     return out
 
 
-def scan(path):
+def scan(path, progress=lambda message: None):
     path = full(path)
     if is_link(path):
         return {'path': str(path), 'already_linked': True, 'physical_path': str(path.resolve()),
                 'note': 'This entry is a link. Its target is not counted as source-drive usage.'}
-    return {'path': str(path), 'already_linked': False, **summary(snapshot(path, hashes=False)),
+    return {'path': str(path), 'already_linked': False, **summary(snapshot(path, hashes=False, progress=progress)),
             'free': shutil.disk_usage(path.anchor).free}
