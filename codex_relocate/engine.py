@@ -340,60 +340,74 @@ class Engine:
 
     def resume(self, job_id):
         with self.locked():
-            return self._resume(self.load(job_id))
+            job = self.load(job_id)
+            if job['phase'] == 'copying':
+                source = Path(job['source'])
+                check_apps(source)
+                self._assert_directory(source, job['source_identity'])
+                self.report('Checking the source before resuming…')
+                current = snapshot(source, progress=self.report)
+                if current != job['manifest']:
+                    self.report('The source changed. Matching staged files will be reused.')
+                    return self._refresh(job, current)
+            return self._resume(job)
 
     def refresh(self, job_id):
+        with self.locked():
+            return self._refresh(self.load(job_id))
+
+    def _refresh(self, job, current=None):
         # The source has never switched in this phase. Reconcile only the
         # destination owned by this journal, keeping every mismatched entry.
-        with self.locked():
-            job = self.load(job_id)
-            source, dest, backup = (Path(job[key]) for key in ('source', 'destination', 'backup'))
-            if job['phase'] != 'copying' or exists(backup):
-                raise MigrationError('Only a copy that has never switched can be refreshed.')
-            check_apps(source)
-            self._assert_directory(source, job['source_identity'])
-            self._assert_directory(dest, job['destination_identity'])
-            self._recover_partial(job, dest)
-            stage = dest / ('.relocate-copy-' + job_id)
-            if exists(stage):
-                self._stage(job, dest)
-                os.rmdir(win.extended(stage))
-                job.pop('copy_stage_identity', None)
+        job_id = job['id']
+        source, dest, backup = (Path(job[key]) for key in ('source', 'destination', 'backup'))
+        if job['phase'] != 'copying' or exists(backup):
+            raise MigrationError('Only a copy that has never switched can be refreshed.')
+        check_apps(source)
+        self._assert_directory(source, job['source_identity'])
+        self._assert_directory(dest, job['destination_identity'])
+        self._recover_partial(job, dest)
+        stage = dest / ('.relocate-copy-' + job_id)
+        if exists(stage):
+            self._stage(job, dest)
+            os.rmdir(win.extended(stage))
+            job.pop('copy_stage_identity', None)
 
+        if current is None:
             self.report('Hashing the current source…')
             current = snapshot(source, progress=self.report)
-            self.report('Checking which staged files can be reused…')
-            staged = snapshot(dest, progress=self.report)
-            expected = destination_content(current)
-            changed = content(staged)
-            conflicts = set()
-            for rel, item in changed.items():
-                if expected.get(rel) != item:
-                    conflicts.add(Path(rel))
-            top_conflicts = sorted(path for path in conflicts if not any(
-                parent in conflicts for parent in path.parents))
-            if top_conflicts:
+        self.report('Checking which staged files can be reused…')
+        staged = snapshot(dest, progress=self.report)
+        expected = destination_content(current)
+        changed = content(staged)
+        conflicts = set()
+        for rel, item in changed.items():
+            if expected.get(rel) != item:
+                conflicts.add(Path(rel))
+        top_conflicts = sorted(path for path in conflicts if not any(
+            parent in conflicts for parent in path.parents))
+        if top_conflicts:
+            self.checkpoint()
+            kept = dest.parent / ('.relocate-refresh-kept-' + uuid.uuid4().hex)
+            os.mkdir(win.extended(kept))
+            win.copy_acl(dest, kept)
+            self.progress('Preserving conflicting staged entries at ' + str(kept))
+            for rel in top_conflicts:
                 self.checkpoint()
-                kept = dest.parent / ('.relocate-refresh-kept-' + uuid.uuid4().hex)
-                os.mkdir(win.extended(kept))
-                win.copy_acl(dest, kept)
-                self.progress('Preserving conflicting staged entries at ' + str(kept))
-                for rel in top_conflicts:
-                    self.checkpoint()
-                    target = kept / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.rename(win.extended(dest / rel), win.extended(target))
+                target = kept / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(win.extended(dest / rel), win.extended(target))
 
-            previous_generation = job.get('manifest_generation')
-            job['manifest_generation'] = uuid.uuid4().hex
-            job['manifest'] = current
-            job['summary'] = summary(current)
-            self.save(job)
-            # The journal now points at the new manifest. An interruption
-            # before that atomic update leaves the original manifest usable.
-            old_manifest = self.state_dir / self._manifest_name(job_id, previous_generation)
-            old_manifest.unlink(missing_ok=True)
-            return self._resume(job)
+        previous_generation = job.get('manifest_generation')
+        job['manifest_generation'] = uuid.uuid4().hex
+        job['manifest'] = current
+        job['summary'] = summary(current)
+        self.save(job)
+        # The journal now points at the new manifest. An interruption
+        # before that atomic update leaves the original manifest usable.
+        old_manifest = self.state_dir / self._manifest_name(job_id, previous_generation)
+        old_manifest.unlink(missing_ok=True)
+        return self._resume(job)
 
     def _assert_directory(self, path, expected):
         no_link_ancestors(path)
